@@ -446,14 +446,14 @@ impl PackEncoder {
         let blob_res = blob_results?;
         let tag_res = tag_results?;
 
-        let mut all_res = vec![commit_res, tree_res, blob_res, tag_res];
+        let all_res = [commit_res, tree_res, blob_res, tag_res];
 
-        let mut idx_entries = Vec::new();
-        for res in &mut all_res {
-            for data in res {
-                data.1.offset = self.inner_offset as u64;
-                self.write_all_and_update(&data.0).await;
-                idx_entries.push(data.1.clone());
+        let mut idx_entries = Vec::with_capacity(self.object_number);
+        for res in all_res {
+            for (obj_data, mut index_entry) in res {
+                index_entry.offset = self.inner_offset as u64;
+                self.write_all_and_update(&obj_data).await;
+                idx_entries.push(index_entry);
             }
         }
 
@@ -482,8 +482,7 @@ impl PackEncoder {
     ) -> Result<Vec<(Vec<u8>, IndexEntry)>, GitError> {
         let mut current_offset = 0usize;
         let mut window: VecDeque<(Entry, usize)> = VecDeque::with_capacity(window_size);
-        let mut res: Vec<(Vec<u8>, IndexEntry)> = Vec::new();
-        //let mut idx_entries: Vec<IndexEntry> = Vec::new();
+        let mut res: Vec<(Vec<u8>, IndexEntry)> = Vec::with_capacity(bucket.len());
 
         for entry in bucket.iter_mut() {
             //let entry_for_window = entry.clone();
@@ -584,8 +583,9 @@ impl PackEncoder {
             if window.len() > window_size {
                 window.pop_front();
             }
-            res.push((obj_data.clone(), IndexEntry::new(entry, 0)));
-            current_offset += obj_data.len();
+            let obj_len = obj_data.len();
+            res.push((obj_data, IndexEntry::new(entry, 0)));
+            current_offset += obj_len;
         }
         Ok(res)
     }
@@ -612,7 +612,7 @@ impl PackEncoder {
             ));
         }
 
-        let mut idx_entries = Vec::new();
+        let mut idx_entries = Vec::with_capacity(self.object_number);
         let batch_size = usize::max(1000, entry_rx.max_capacity() / 10); // A temporary value, not optimized
         tracing::info!("encode with batch size: {}", batch_size);
         loop {
@@ -786,6 +786,169 @@ mod tests {
         tracing::debug!("start check format");
         p.decode(&mut reader, |_| {}, None::<fn(ObjectHash)>)
             .expect("pack file format error");
+    }
+
+    fn similar_blob_entries_for_copy_elision_test() -> Vec<Entry> {
+        let shared_prefix = "copy-elision-shared-prefix-".repeat(8);
+        [
+            "base-content",
+            "base-content-with-small-change-a",
+            "base-content-with-small-change-b",
+            "base-content-with-small-change-c",
+        ]
+        .into_iter()
+        .map(|suffix| Blob::from_content(&format!("{shared_prefix}{suffix}")).into())
+        .collect()
+    }
+
+    fn pack_object_type_number(encoded: &[u8]) -> u8 {
+        (encoded[0] >> 4) & 0x07
+    }
+
+    fn decode_pack_entries(data: &[u8]) -> Vec<Entry> {
+        let max_pack_size_u64 = if cfg!(target_pointer_width = "64") {
+            6u64 * 1024 * 1024 * 1024
+        } else {
+            2u64 * 1024 * 1024 * 1024
+        };
+        let max_pack_size = usize::try_from(max_pack_size_u64).unwrap_or_else(|_| {
+            panic!(
+                "internal assertion failed: pack size cap {} does not fit in usize on this \
+                 target; this should be unreachable given the target_pointer_width configuration",
+                max_pack_size_u64
+            )
+        });
+        let decoded_entries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let decoded_entries_clone = decoded_entries.clone();
+        let mut p = Pack::new(
+            None,
+            Some(max_pack_size),
+            Some(PathBuf::from("/tmp/.cache_temp")),
+            true,
+        );
+        let mut reader = Cursor::new(data);
+
+        p.decode(
+            &mut reader,
+            move |entry| {
+                decoded_entries_clone
+                    .lock()
+                    .expect("decoded entries mutex")
+                    .push(entry.inner);
+            },
+            None::<fn(ObjectHash)>,
+        )
+        .expect("pack file format error");
+
+        let entries = Arc::try_unwrap(decoded_entries)
+            .expect("all decode callbacks released")
+            .into_inner()
+            .expect("decoded entries mutex");
+        assert_eq!(p.number, entries.len());
+        entries
+    }
+
+    #[test]
+    fn test_try_as_offset_delta_keeps_one_result_per_input() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let entries = similar_blob_entries_for_copy_elision_test();
+        let expected_hashes: Vec<_> = entries.iter().map(|entry| entry.hash).collect();
+
+        let results =
+            PackEncoder::try_as_offset_delta(entries, 3, false).expect("delta encode bucket");
+
+        assert_eq!(results.len(), expected_hashes.len());
+        for ((obj_data, index_entry), expected_hash) in results.iter().zip(expected_hashes) {
+            assert!(!obj_data.is_empty());
+            assert_eq!(index_entry.hash, expected_hash);
+            assert_eq!(index_entry.offset, 0);
+        }
+
+        let offset_delta_type = ObjectType::OffsetDelta.to_pack_type_u8().unwrap();
+        assert!(
+            results
+                .iter()
+                .skip(1)
+                .any(|(obj_data, _)| pack_object_type_number(obj_data) == offset_delta_type)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_delta_window_pack_decodes_after_copy_elision() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let entries = similar_blob_entries_for_copy_elision_test();
+        let expected_hashes: Vec<_> = entries.iter().map(|entry| entry.hash).collect();
+        let (tx, mut rx) = mpsc::channel(16);
+        let (entry_tx, entry_rx) = mpsc::channel::<MetaAttached<Entry, EntryMeta>>(16);
+
+        let encoder = PackEncoder::new(entries.len(), 4, tx);
+        let handle = encoder.encode_async(entry_rx).await.unwrap();
+
+        for entry in entries {
+            entry_tx
+                .send(MetaAttached {
+                    inner: entry,
+                    meta: EntryMeta::new(),
+                })
+                .await
+                .unwrap();
+        }
+        drop(entry_tx);
+
+        let mut result = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            result.extend(chunk);
+        }
+        handle.await.unwrap();
+
+        let decoded_entries = decode_pack_entries(&result);
+        assert_eq!(decoded_entries.len(), expected_hashes.len());
+        for expected_hash in expected_hashes {
+            assert!(
+                decoded_entries
+                    .iter()
+                    .any(|entry| entry.hash == expected_hash)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_parallel_encode_decodes_after_owned_write() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let entries = similar_blob_entries_for_copy_elision_test();
+        let expected_hashes: Vec<_> = entries.iter().map(|entry| entry.hash).collect();
+        let (tx, mut rx) = mpsc::channel(16);
+        let (entry_tx, entry_rx) = mpsc::channel::<MetaAttached<Entry, EntryMeta>>(16);
+
+        let mut encoder = PackEncoder::new(entries.len(), 0, tx);
+        let handle = tokio::spawn(async move { encoder.parallel_encode(entry_rx).await });
+
+        for entry in entries {
+            entry_tx
+                .send(MetaAttached {
+                    inner: entry,
+                    meta: EntryMeta::new(),
+                })
+                .await
+                .unwrap();
+        }
+        drop(entry_tx);
+
+        let mut result = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            result.extend(chunk);
+        }
+        handle.await.unwrap().unwrap();
+
+        let decoded_entries = decode_pack_entries(&result);
+        assert_eq!(decoded_entries.len(), expected_hashes.len());
+        for expected_hash in expected_hashes {
+            assert!(
+                decoded_entries
+                    .iter()
+                    .any(|entry| entry.hash == expected_hash)
+            );
+        }
     }
 
     #[tokio::test]
